@@ -1,0 +1,152 @@
+name: Build ARM64 NDK
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 1 1 * *'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set tag
+        id: date
+        run: echo "tag=$(date +%Y%m%d)" >> $GITHUB_OUTPUT
+
+      - name: Download Termux packages (aarch64)
+        run: |
+          set -euo pipefail
+          BASE=https://packages.termux.dev/apt/termux-main
+          curl -fsSL "$BASE/dists/stable/main/binary-aarch64/Packages" -o Packages
+          mkdir -p debs
+          python3 - "$BASE" <<'PY'
+          import re, sys, urllib.request, os, pathlib
+          base = sys.argv[1]
+          idx = open("Packages", encoding="utf-8", errors="ignore").read()
+          pkgs = ["clang","lld","llvm","libllvm","libcompiler-rt","libc++",
+                  "libffi","libxml2","ncurses","zlib","zstd",
+                  "libandroid-support","libiconv","ndk-sysroot"]
+          os.makedirs("debs", exist_ok=True)
+          for p in pkgs:
+              m = re.search(rf"^Package: {re.escape(p)}$(.*?)(?=\n\n)", idx, re.M | re.S)
+              if not m:
+                  print("skip", p); continue
+              f = re.search(r"^Filename: (\S+)$", m.group(1), re.M)
+              if not f:
+                  print("no filename", p); continue
+              url = base + "/" + f.group(1)
+              out = pathlib.Path("debs") / f.group(1).split("/")[-1]
+              if out.exists(): continue
+              try:
+                  urllib.request.urlretrieve(url, out)
+                  print("ok", p, out.stat().st_size // 1024 // 1024, "MB")
+              except Exception as e:
+                  print("ERR", p, e)
+          PY
+
+      - name: Unpack into prefix
+        run: |
+          set -euo pipefail
+          mkdir -p stage
+          for f in debs/*.deb; do dpkg-deb -x "$f" stage; done
+          PREFIX=stage/data/data/com.termux/files/usr
+          test -x "$PREFIX/bin/clang"
+
+      - name: Add arch asm headers from linux-libc-dev(arm64)
+        run: |
+          set -euo pipefail
+          dpkg --add-architecture arm64
+          apt-get update -qq
+          cd /tmp
+          apt-get download linux-libc-dev:arm64
+          dpkg-deb -x linux-libc-dev_*_arm64.deb lh
+          PREFIX=$GITHUB_WORKSPACE/stage/data/data/com.termux/files/usr
+          SRC=""
+          for c in lh/usr/include/asm lh/usr/include/aarch64-linux-gnu/asm; do
+            [ -d "$c" ] && SRC="$c" && break
+          done
+          if [ -n "$SRC" ]; then
+            cp -r "$SRC" "$PREFIX/include/asm"
+            cp -r lh/usr/include/asm-generic "$PREFIX/include/asm-generic" || true
+            echo "asm headers from $SRC"
+          else
+            echo "WARN: 未找到 asm 头文件"; exit 1
+          fi
+
+      - name: Wrapper scripts
+        run: |
+          set -euo pipefail
+          PREFIX=$GITHUB_WORKSPACE/stage/data/data/com.termux/files/usr
+          cat > "$PREFIX/bin/ndk-clang" <<'SH'
+          #!/bin/sh
+          D=$(cd "$(dirname "$0")" && pwd)
+          R=$(cd "$D/.." && pwd)
+          export LD_LIBRARY_PATH="$R/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          exec "$D/clang" --target=aarch64-linux-android26 --sysroot="$R" "$@"
+          SH
+          sed 's#/clang"#/clang++"#' "$PREFIX/bin/ndk-clang" > "$PREFIX/bin/ndk-clang++"
+          cat > "$PREFIX/bin/ndk-ld" <<'SH'
+          #!/bin/sh
+          D=$(cd "$(dirname "$0")" && pwd)
+          R=$(cd "$D/.." && pwd)
+          export LD_LIBRARY_PATH="$R/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          exec "$D/ld.lld" "$@"
+          SH
+          for t in ar nm strip objcopy; do
+            cat > "$PREFIX/bin/ndk-$t" <<SH
+          #!/bin/sh
+          D=\$(cd "\$(dirname "\$0")" && pwd)
+          R=\$(cd "\$D/.." && pwd)
+          export LD_LIBRARY_PATH="\$R/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+          exec "\$D/llvm-$t" "\$@"
+          SH
+          done
+          chmod +x "$PREFIX/bin/ndk-"*
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp -r stage/data/data/com.termux/files/usr out/ndk-arm64
+          VER=$(out/ndk-arm64/bin/ndk-clang --version 2>/dev/null | head -1 || echo "clang")
+          cat > out/ndk-arm64/使用说明.txt <<EOF
+ANDROID NDK (aarch64 host) - 由 Termux 包重新打包
+版本: $VER
+用法: export PATH=\$PWD/ndk-arm64/bin:\$PATH ; ndk-clang hello.c -o hello
+注意: 目标 API 默认 android26；可用 --target=aarch64-linux-androidXX 覆盖
+构建日期: $(date -u +%Y-%m-%dT%H:%M:%SZ)
+EOF
+          tar -C out -czf ndk-arm64-${{ steps.date.outputs.tag }}.tar.gz ndk-arm64
+          ls -lh ndk-arm64-*.tar.gz
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ndk-arm64-${{ steps.date.outputs.tag }}
+          path: ndk-arm64-*.tar.gz
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ndk-${{ steps.date.outputs.tag }}
+          name: "Android NDK ARM64 - ${{ steps.date.outputs.tag }}"
+          body: |
+            ## ARM64 主机的 Android NDK（clang + sysroot 打包）
+
+            - 来源：Termux aarch64 包（clang/lld/llvm/ndk-sysroot/libc++ 等）
+            - 额外：从 linux-libc-dev(arm64) 补 `asm` 头文件
+            - 提供 `ndk-clang / ndk-clang++ / ndk-ld / ndk-ar / ndk-strip` 包装脚本
+            - 默认目标：aarch64-linux-android26
+
+            ```bash
+            tar -xzf ndk-arm64-*.tar.gz
+            export PATH=$PWD/ndk-arm64/bin:$PATH
+            ndk-clang --version
+            ```
+          files: ndk-arm64-*.tar.gz
