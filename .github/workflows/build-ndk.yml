@@ -51,10 +51,10 @@ jobs:
       - name: Add asm headers from linux-libc-dev (arm64)
         run: |
           set -euo pipefail
-          dpkg --add-architecture arm64
-          apt-get update -qq
+          sudo dpkg --add-architecture arm64
+          sudo apt-get update -qq
           cd /tmp
-          apt-get download linux-libc-dev:arm64
+          apt-get download linux-libc-dev:arm64 || sudo apt-get download linux-libc-dev:arm64
           dpkg-deb -x linux-libc-dev_*_arm64.deb lh
           PREFIX=$GITHUB_WORKSPACE/stage/data/data/com.termux/files/usr
           SRC=""
