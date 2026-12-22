@@ -134,15 +134,19 @@ jobs:
           done
           chmod +x "$PREFIX/bin/ndk-"*
 
-      - name: Smoke test (compile a real ARM64 binary)
+      - name: Verify toolchain (static ELF check)
         run: |
           set -euo pipefail
           PREFIX=$GITHUB_WORKSPACE/stage/data/data/com.termux/files/usr
-          "$PREFIX/bin/ndk-clang" --version
-          printf '#include <stdint.h>\nint main(void){ return 0; }\n' > /tmp/ndk_smoke.c
-          "$PREFIX/bin/ndk-clang" /tmp/ndk_smoke.c -o /tmp/ndk_smoke
-          "$PREFIX/bin/ndk-readelf" -h /tmp/ndk_smoke | grep -q 'AArch64'
-          echo "smoke test OK: compiled AArch64 binary"
+          # Termux 二进制的解释器是 /system/bin/linker64，在 Ubuntu runner 上无法直接执行，
+          # 这里用系统 readelf 做静态检查：确认 clang 是 aarch64 ELF、sysroot/头文件齐全。
+          test -f "$PREFIX/bin/clang-21"
+          test -x "$PREFIX/bin/ndk-clang"
+          readelf -h "$PREFIX/bin/clang-21" | grep -q 'AArch64'
+          test -d "$PREFIX/include"
+          test -f "$PREFIX/include/zstd.h"
+          test -f "$PREFIX/ndk-sysroot/usr/include/sys/cdefs.h" || test -d "$PREFIX/sysroot"
+          echo "verify OK: aarch64 clang + headers present"
 
       - name: Package
         run: |
@@ -161,7 +165,7 @@ jobs:
               cp -L "$target" "$l"
             fi
           done
-          VER=$("$PREFIX/bin/ndk-clang" --version 2>/dev/null | head -1 || true)
+          VER=$(readelf -p .comment "$PREFIX/bin/clang-21" 2>/dev/null | grep -oE 'clang version [0-9.]+' | head -1 || true)
           {
             echo "ANDROID NDK (aarch64 host) - 由 Termux 包重新打包"
             echo "版本: ${VER:-unknown}"
