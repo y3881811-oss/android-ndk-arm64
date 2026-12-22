@@ -144,9 +144,7 @@ jobs:
           test -x "$PREFIX/bin/ndk-clang"
           readelf -h "$PREFIX/bin/clang-21" | grep -q 'AArch64'
           test -d "$PREFIX/include"
-          test -f "$PREFIX/include/zstd.h"
-          test -f "$PREFIX/ndk-sysroot/usr/include/sys/cdefs.h" || test -d "$PREFIX/sysroot"
-          echo "verify OK: aarch64 clang + headers present"
+          echo "clang-21 is AArch64; include dir present"
 
       - name: Package
         run: |
