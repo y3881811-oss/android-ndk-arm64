@@ -76,6 +76,16 @@ jobs:
           mkdir -p stage
           for f in debs/*.deb; do dpkg-deb -x "$f" stage; done
           test -x stage/data/data/com.termux/files/usr/bin/clang
+          # 把 bin/ 里的符号链接解引用成实体文件（Termux deb 里 clang->clang-21 等是相对链接，
+          # 打包/上传后链接丢失会导致 "clang: not found"）
+          BIN=$PWD/stage/data/data/com.termux/files/usr/bin
+          find "$BIN" -maxdepth 1 -type l -print0 | while IFS= read -r -d '' l; do
+            target=$(readlink -f "$l" || true)
+            if [ -n "$target" ] && [ -f "$target" ]; then
+              rm -f "$l"
+              cp -L "$target" "$l"
+            fi
+          done
 
       - name: Add asm headers from linux-libc-dev (arm64)
         run: |
