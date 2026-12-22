@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -80,11 +80,13 @@ jobs:
       - name: Add asm headers from linux-libc-dev (arm64)
         run: |
           set -euo pipefail
-          sudo dpkg --add-architecture arm64
+          ARCH=$(dpkg --print-architecture)   # ARM runner 上是 arm64
+          echo "host arch: $ARCH"
           sudo apt-get update -qq
           cd /tmp
-          apt-get download linux-libc-dev:arm64 || sudo apt-get download linux-libc-dev:arm64
-          dpkg-deb -x linux-libc-dev_*_arm64.deb lh
+          apt-get download linux-libc-dev
+          DEB=$(ls linux-libc-dev_*_*.deb | head -1)
+          dpkg-deb -x "$DEB" lh
           PREFIX=$GITHUB_WORKSPACE/stage/data/data/com.termux/files/usr
           SRC=""
           for c in lh/usr/include/asm lh/usr/include/aarch64-linux-gnu/asm; do
