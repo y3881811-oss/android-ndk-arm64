@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ndk-build
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -17,12 +21,19 @@ jobs:
 
       - name: Set tag
         id: date
-        run: echo "tag=$(date +%Y%m%d-%H%M)" >> $GITHUB_OUTPUT
+        run: echo "tag=$(date +%Y%m%d-%H%M%S)" >> $GITHUB_OUTPUT
+
+      - name: Cache deb packages
+        uses: actions/cache@v4
+        with:
+          path: debs
+          key: termux-debs-${{ hashFiles('.github/workflows/build-ndk.yml') }}
+          restore-keys: termux-debs-
 
       - name: Download Termux packages (aarch64)
         shell: python
         run: |
-          import re, os, pathlib, urllib.request
+          import re, os, pathlib, urllib.request, hashlib, time
           base = "https://packages.termux.dev/apt/termux-main"
           idx = urllib.request.urlopen(base + "/dists/stable/main/binary-aarch64/Packages", timeout=120).read().decode("utf-8", "ignore")
           pkgs = ["clang", "lld", "llvm", "libllvm", "libcompiler-rt", "libc++",
@@ -33,17 +44,35 @@ jobs:
               m = re.search(rf"^Package: {re.escape(p)}$(.*?)(?=\n\n)", idx, re.M | re.S)
               if not m:
                   print("skip", p); continue
-              f = re.search(r"^Filename: (\S+)$", m.group(1), re.M)
+              block = m.group(1)
+              f = re.search(r"^Filename: (\S+)$", block, re.M)
+              sha = re.search(r"^SHA256: (\w+)$", block, re.M)
               if not f:
                   print("no filename", p); continue
               out = pathlib.Path("debs") / f.group(1).split("/")[-1]
-              if out.exists(): continue
-              urllib.request.urlretrieve(base + "/" + f.group(1), out)
-              print("ok", p, out.stat().st_size // 1024 // 1024, "MB")
+              if out.exists():
+                  # 校验缓存的 deb，损坏则重下
+                  if sha and hashlib.sha256(out.read_bytes()).hexdigest() == sha.group(1):
+                      print("cached ok", p); continue
+                  print("cache corrupt, redownload", p); out.unlink()
+              url = base + "/" + f.group(1)
+              for attempt in range(4):
+                  try:
+                      data = urllib.request.urlopen(url, timeout=180).read()
+                      if sha and hashlib.sha256(data).hexdigest() != sha.group(1):
+                          raise ValueError("sha256 mismatch")
+                      out.write_bytes(data)
+                      print("ok", p, out.stat().st_size // 1024 // 1024, "MB")
+                      break
+                  except Exception as e:
+                      print("retry", p, attempt + 1, e)
+                      if attempt == 3: raise
+                      time.sleep(2 * (attempt + 1))
 
       - name: Unpack into prefix
         run: |
           set -euo pipefail
+          rm -rf stage
           mkdir -p stage
           for f in debs/*.deb; do dpkg-deb -x "$f" stage; done
           test -x stage/data/data/com.termux/files/usr/bin/clang
@@ -63,7 +92,7 @@ jobs:
           done
           test -n "$SRC"
           cp -r "$SRC" "$PREFIX/include/asm"
-          if [ -d lh/usr/include/asm-generic ]; then cp -r lh/usr/include/asm-generic "$PREFIX/include/asm-generic"; fi
+          if [ -d lh/usr/include/asm-generic ]; then cp -r "$PREFIX/include/asm-generic" 2>/dev/null || cp -r lh/usr/include/asm-generic "$PREFIX/include/asm-generic"; fi
           echo "asm <== $SRC"
 
       - name: Wrapper scripts
@@ -78,7 +107,7 @@ jobs:
             'exec "$D/clang" --target=aarch64-linux-android26 --sysroot="$R" "$@"' \
             > "$PREFIX/bin/ndk-clang"
           sed 's#/clang"#/clang++"#' "$PREFIX/bin/ndk-clang" > "$PREFIX/bin/ndk-clang++"
-          for t in ld.lld ar nm strip objcopy; do
+          for t in ld.lld ar nm strip objcopy readelf; do
             case "$t" in
               ld.lld) name=ndk-ld ;;
               *) name=ndk-$t ;;
@@ -93,12 +122,33 @@ jobs:
           done
           chmod +x "$PREFIX/bin/ndk-"*
 
+      - name: Smoke test (compile a real ARM64 binary)
+        run: |
+          set -euo pipefail
+          PREFIX=$GITHUB_WORKSPACE/stage/data/data/com.termux/files/usr
+          "$PREFIX/bin/ndk-clang" --version
+          printf '#include <stdint.h>\nint main(void){ return 0; }\n' > /tmp/ndk_smoke.c
+          "$PREFIX/bin/ndk-clang" /tmp/ndk_smoke.c -o /tmp/ndk_smoke
+          "$PREFIX/bin/ndk-readelf" -h /tmp/ndk_smoke | grep -q 'AArch64'
+          echo "smoke test OK: compiled AArch64 binary"
+
       - name: Package
         run: |
           set -euo pipefail
           mkdir -p out
-          cp -r stage/data/data/com.termux/files/usr out/ndk-arm64
+          rm -rf out/ndk-arm64
+          cp -a stage/data/data/com.termux/files/usr out/ndk-arm64
           PREFIX=$GITHUB_WORKSPACE/out/ndk-arm64
+          # 去掉 man/doc/terminfo：里面全是符号链接，解压到 /sdcard 会报几百条 Operation not permitted
+          rm -rf "$PREFIX/share/man" "$PREFIX/share/doc" "$PREFIX/share/terminfo"
+          # lib 里的版本别名是符号链接，解引用成实体文件，避免解压端不支持 symlink
+          find "$PREFIX/lib" -maxdepth 1 -type l -print0 | while IFS= read -r -d '' l; do
+            target=$(readlink -f "$l" || true)
+            if [ -n "$target" ] && [ -f "$target" ]; then
+              rm -f "$l"
+              cp -L "$target" "$l"
+            fi
+          done
           VER=$("$PREFIX/bin/ndk-clang" --version 2>/dev/null | head -1 || true)
           {
             echo "ANDROID NDK (aarch64 host) - 由 Termux 包重新打包"
@@ -115,6 +165,7 @@ jobs:
         with:
           name: ndk-arm64-${{ steps.date.outputs.tag }}
           path: ndk-arm64-*.tar.gz
+          retention-days: 7
 
       - name: Release
         uses: softprops/action-gh-release@v2
@@ -126,8 +177,9 @@ jobs:
 
             - 来源：Termux aarch64 包（clang / lld / llvm / ndk-sysroot / libc++ 等）
             - 额外：从 linux-libc-dev(arm64) 补 `asm` 头文件
-            - 提供 `ndk-clang / ndk-clang++ / ndk-ld / ndk-ar / ndk-nm / ndk-strip / ndk-objcopy`
+            - 提供 `ndk-clang / ndk-clang++ / ndk-ld / ndk-ar / ndk-nm / ndk-strip / ndk-objcopy / ndk-readelf`
             - 默认目标 `aarch64-linux-android26`
+            - 已清理 man/doc 与符号链接，解压到 Android /sdcard 不再报错
 
             ```bash
             tar -xzf ndk-arm64-*.tar.gz
